@@ -1,0 +1,4 @@
+# Optional extra: install alongside requirements.txt to enable the LoRA
+# adapter selector (see the "Adapters" section of the README). Not required
+# for plain Subtext or for steer/swap/ablate interventions.
+peft>=0.11

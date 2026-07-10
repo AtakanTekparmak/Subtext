@@ -152,6 +152,113 @@ stricter word-start criterion. Probabilities are computed over the full
 vocabulary before any filtering, so filtering affects legibility only, never
 the readout itself.
 
+## Adapters (optional)
+
+Subtext can chat against a **LoRA adapter** instead of the plain base model, so
+you can watch how a fine-tune reshapes the workspace — or A/B two fine-tunes of
+the same base — through the lens. One base model stays resident; the selected
+adapter is hot-swapped over it via PEFT (transformers' native `load_adapter`),
+and **base is always the default**.
+
+This is fully opt-in. With no adapters configured the selector is hidden, `peft`
+is never imported, and behaviour is byte-for-byte identical to plain Subtext.
+`peft` is only imported the first time an adapter is actually selected:
+
+```bash
+pip install "peft>=0.11"     # only needed if you use an adapter
+```
+
+**Configuring adapters.** An adapter is a `name → source` pair. The `source` is
+either an HuggingFace repo id, a local directory path, or an object
+`{"repo": …, "subfolder"?: …, "revision"?: …}`. Three equivalent mechanisms,
+in increasing precedence (defaults < config file < CLI flags):
+
+```bash
+# 1. repeatable CLI flag: --adapter NAME=SOURCE
+python server.py --adapter arm-a=your-org/your-adapters-a \
+                 --adapter arm-b=/abs/path/to/local/lora
+
+# 2. a JSON config file (see examples/config.example.json)
+python server.py --config examples/config.example.json
+
+# 3. the SUBTEXT_CONFIG environment variable
+SUBTEXT_CONFIG=examples/config.example.json python server.py
+```
+
+```jsonc
+// config file: adapters is a name -> source map
+{
+  "adapters": {
+    "arm-a": "your-org/your-adapters-a",              // HF repo id
+    "arm-b": { "repo": "your-org/your-adapters",      // repo + subfolder
+               "subfolder": "arm-b" },
+    "local": "/abs/path/to/a/local/lora"              // local directory
+  },
+  "band": [12, 26]                                     // see Interventions
+}
+```
+
+When one or more adapters are configured a small selector appears in the header
+(`base` plus one option per adapter); pick one and it applies to every forward
+pass — reading and decode — of the next reply. Adapters are loaded lazily on
+first use, so a configured-but-never-selected adapter downloads nothing.
+
+Worked example — comparing two fine-tuned arms of the same base
+(`AtakanTekparmak/weird-sft-adapters`, used here purely as an illustration, not a
+default). The two arms are subfolders of one repo, so use a config file (the
+`--adapter NAME=SRC` flag only takes a plain repo id or local path, not a
+subfolder):
+
+```jsonc
+// weird-sft.json
+{
+  "adapters": {
+    "arm-a": { "repo": "AtakanTekparmak/weird-sft-adapters", "subfolder": "arm-a" },
+    "arm-b": { "repo": "AtakanTekparmak/weird-sft-adapters", "subfolder": "arm-b" }
+  }
+}
+```
+
+```bash
+python server.py --config weird-sft.json
+```
+
+> **Screening-grade caveat.** The published lens is fit on the *base* model's
+> weights. Readouts taken while an adapter is active are therefore
+> **approximate** — a useful screen for how the fine-tune moves the workspace,
+> not a calibrated measurement. For quantitative work, re-fit the lens on the
+> adapted weights (`jlens.fit()`).
+
+## Interventions (steer / swap / ablate)
+
+Beyond reading the workspace, Subtext can **write** to it: edit the residual
+stream along lens directions and watch the reply and the readouts change. This
+ports the write-side operations from the paper (and from
+[MRIIOT/jspace-scope](https://github.com/MRIIOT/jspace-scope), Apache-2.0; see
+`NOTICE`). The J-lens direction for a vocabulary token *t* at layer *l* is
+`v_t(l) = W_U[t] @ J_l`; on that direction:
+
+- **steer** adds it back in, scaled to the local residual norm: `h' = h + α·‖h‖·v̂`;
+- **ablate** removes the component along it: `h' = h − α·(h·v)·v`;
+- **swap** exchanges the lens coordinates of two tokens, leaving the orthogonal
+  part of `h` untouched.
+
+Edits are *clamped*: applied at every position, at the output of every block in
+a **band** of source layers (the mid-stack "writing" range from the paper),
+during both the reading prefill and the decode.
+
+**Using it.** Click a readout word to open the inspector, then use the
+steer / ablate / swap controls (with a strength slider for α). Each choice adds
+a chip; click a chip to remove it. Send your message and the interventions apply
+to the reply you are about to generate; the chips stay so you can iterate.
+By default edits use the server's band (`--band LO HI`, or `"band"` in the
+config, defaulting to the mid-stack range for the loaded model).
+
+Interventions are fully optional and off by default: with none requested no
+write hooks are registered and frames are identical to plain Subtext. Bad
+requests — a word that is not a single vocabulary token, an unknown adapter, an
+empty band — surface as an inline error and **never drop the socket**.
+
 ## Validation
 
 `verify_accuracy.py` compares this implementation's live path (forward hooks,
@@ -182,7 +289,9 @@ On Windows, run `python -u -X utf8 server.py`, or use `start.bat`.
 
 **Other models.** The server is configured for Qwen3.5-4B because Neuronpedia
 publishes a pre-fitted lens for it (a 27B lens is also published, for larger
-GPUs — edit `MODEL_NAME`/`LENS_FILE` in `server.py`). Any HuggingFace decoder
+GPUs — either edit `MODEL_NAME`/`LENS_FILE` in `server.py`, or pass the
+low-risk overrides `--model` / `--lens-repo` / `--lens-file` / `--lens-revision`
+(also settable in the config file). Any HuggingFace decoder
 can be used by fitting your own lens with `jlens.fit()`; ~100 prompts produces
 a usable lens, and fitting a 4B-scale model takes on the order of an hour on a
 single consumer GPU. See the [reference repo](https://github.com/anthropics/jacobian-lens)
@@ -210,7 +319,10 @@ The method and reference implementation are by Anthropic
 ([jacobian-lens](https://github.com/anthropics/jacobian-lens), Apache 2.0).
 Pre-fitted lens weights are published by
 [Neuronpedia](https://huggingface.co/neuronpedia/jacobian-lens). The model is
-[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B). Subtext is an
-independent project and is not affiliated with Anthropic.
+[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B). The write-side
+interventions (`interventions.py`) are ported from
+[MRIIOT/jspace-scope](https://github.com/MRIIOT/jspace-scope) (Apache 2.0); see
+`NOTICE`. Subtext is an independent project and is not affiliated with
+Anthropic.
 
 Licensed under Apache 2.0.

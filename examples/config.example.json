@@ -1,0 +1,8 @@
+{
+  "adapters": {
+    "arm-a": "your-org/your-adapters-a",
+    "arm-b": { "repo": "your-org/your-adapters", "subfolder": "arm-b" },
+    "local-run": "/abs/path/to/a/local/lora"
+  },
+  "band": [12, 26]
+}

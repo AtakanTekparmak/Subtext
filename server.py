@@ -8,10 +8,14 @@
 #
 # Run:  python server.py   → http://localhost:8765
 
+import argparse
 import asyncio
+import contextlib
 import json
+import os
 import pathlib
 import re
+import sys
 
 import torch
 import transformers
@@ -22,13 +26,62 @@ from fastapi.responses import FileResponse
 import jlens
 from jlens.vis import _meaningful_token_mask
 
-MODEL_NAME = "Qwen/Qwen3.5-4B"
-LENS_REPO = "neuronpedia/jacobian-lens"
-LENS_REVISION = "qwen-n1000"
-LENS_FILE = "qwen3.5-4b/jlens/Salesforce-wikitext/Qwen3.5-4B_jacobian_lens_n1000.pt"
+import adapters as adapters_mod          # pure module; no peft at import
+import interventions                     # pure torch; no peft
 
 HERE = pathlib.Path(__file__).parent
-PORT = 8765
+
+# ---- defaults: exactly today's behaviour ----
+_D = dict(
+    model="Qwen/Qwen3.5-4B",
+    lens_repo="neuronpedia/jacobian-lens",
+    lens_revision="qwen-n1000",
+    lens_file="qwen3.5-4b/jlens/Salesforce-wikitext/Qwen3.5-4B_jacobian_lens_n1000.pt",
+    host="127.0.0.1", port=8765,
+    adapters={},        # name -> source; empty => selector hidden, no peft
+    band=None,          # [lo,hi] source layers; None => mid-stack default
+)
+
+
+def _load_config(argv):
+    # Precedence: built-in defaults < JSON config file < CLI flags. A file is
+    # read only if --config is passed or SUBTEXT_CONFIG is set (both unset by
+    # default); argv is [] when imported as a library, so defaults apply then.
+    cfg = {**_D, "adapters": dict(_D["adapters"])}   # copy the mutable adapters map
+    p = argparse.ArgumentParser(prog="server.py", add_help=True)
+    p.add_argument("--config", help="JSON config file")
+    p.add_argument("--model")
+    p.add_argument("--lens-repo"); p.add_argument("--lens-file")
+    p.add_argument("--lens-revision")
+    p.add_argument("--host"); p.add_argument("--port", type=int)
+    p.add_argument("--band", nargs=2, type=int, metavar=("LO", "HI"))
+    p.add_argument("--adapter", action="append", default=[], metavar="NAME=SRC",
+                   help="repeatable; SRC is an HF repo id or local path")
+    args = p.parse_args(argv)
+    path = args.config or os.environ.get("SUBTEXT_CONFIG")
+    if path:
+        with open(path) as f:
+            file_cfg = json.load(f)
+        cfg.update({k: v for k, v in file_cfg.items() if v is not None})
+    for cli, key in (("model", "model"), ("host", "host"), ("port", "port"),
+                     ("band", "band"), ("lens_repo", "lens_repo"),
+                     ("lens_file", "lens_file"), ("lens_revision", "lens_revision")):
+        v = getattr(args, cli)
+        if v is not None:
+            cfg[key] = v
+    for item in args.adapter:                     # --adapter NAME=SRC
+        name, _, src = item.partition("=")
+        cfg["adapters"][name.strip()] = src.strip()
+    return cfg
+
+
+CONFIG = _load_config(sys.argv[1:] if __name__ == "__main__" else [])
+
+MODEL_NAME    = CONFIG["model"]
+LENS_REPO     = CONFIG["lens_repo"]
+LENS_REVISION = CONFIG["lens_revision"]
+LENS_FILE     = CONFIG["lens_file"]
+HOST, PORT    = CONFIG["host"], CONFIG["port"]
 TOPK_PER_LAYER = 8
 MAX_WORDS_PER_FRAME = 14
 # Fractions of network depth to read out at. Sparse early (reading), dense in
@@ -64,8 +117,12 @@ VIZ_LAYERS = sorted({min(lens.source_layers, key=lambda s, w=w: abs(s - w)) for 
 LAYER_DEPTH = {l: l / (n_layers - 1) for l in VIZ_LAYERS}
 print(f"[subtext] reading layers {VIZ_LAYERS} of {n_layers}")
 
-# Keep only the layers we use, resident on the GPU (transport is then free).
-lens.jacobians = {l: lens.jacobians[l].to(DEVICE) for l in VIZ_LAYERS}
+# Move the readout layers to the device in place (transport is then free). The
+# other fitted Jacobians stay on CPU rather than being discarded, so band
+# interventions can still touch them (LensVectors._J moves any touched layer to
+# device on demand); memory stays bounded to viz + only the intervened layers.
+for l in VIZ_LAYERS:
+    lens.jacobians[l] = lens.jacobians[l].to(DEVICE)
 
 # Display mask: word-like tokens only (the paper's own filter), further
 # restricted to ASCII so the stream reads in English.
@@ -88,6 +145,24 @@ else:
     torch.save(display_mask, _mask_path)
     display_mask = display_mask.to(DEVICE)
 print(f"[subtext] display vocabulary: {int(display_mask.sum())} word tokens")
+
+# --- intervention/adapter support (all inert unless used) ---
+adapters = adapters_mod.AdapterManager(CONFIG["adapters"], hf_model)
+
+# Default intervention band: the mid-stack "workspace" (the paper's writing
+# range), as source-layer indices. Only read when interventions are requested.
+if CONFIG["band"]:
+    BAND = tuple(CONFIG["band"])
+else:
+    BAND = (round(0.35 * (n_layers - 1)), round(0.75 * (n_layers - 1)))
+
+# Inert reference holder (no compute/device transfer until .vector() is called).
+# Fold the final-norm (RMSNorm) gain into the target direction so steer/swap/ablate
+# match the readout basis (jlens.unembed applies it before lm_head).
+_final_norm = getattr(model, "_final_norm", None)
+LENS_VECTORS = interventions.LensVectors(
+    hf_model.get_output_embeddings().weight, lens,
+    finalnorm_weight=getattr(_final_norm, "weight", None))
 
 
 class ResidualCatcher:
@@ -164,6 +239,12 @@ def encode_chat(messages: list[dict]) -> tuple[torch.Tensor, int]:
     return ids, min(prev.shape[1], ids.shape[1] - 1)
 
 
+# One resident model is shared by every connection; adapter state and the
+# read/write hooks are global mutations of it. Serialize whole generations so a
+# second tab mid-request can't swap the adapter or cross-contaminate hooks on an
+# in-flight reply. Invisible with a single client.
+_gen_lock = asyncio.Lock()
+
 app = FastAPI()
 
 
@@ -178,6 +259,8 @@ async def ws_chat(ws: WebSocket):
     await ws.send_text(json.dumps({
         "type": "hello", "model": MODEL_NAME.split("/")[-1],
         "n_layers": n_layers, "layers": VIZ_LAYERS,
+        "adapters": adapters.names(),   # [] when none configured -> UI hides selector
+        "band": list(BAND),
     }))
     try:
         while True:
@@ -188,66 +271,91 @@ async def ws_chat(ws: WebSocket):
             max_new = min(int(req.get("max_tokens", 220)), 512)
             temperature = float(req.get("temperature", 0.8))
 
-            input_ids, read_from = encode_chat(messages)
-            catcher = ResidualCatcher(model.layers, VIZ_LAYERS)
+            adapter_name = req.get("adapter")           # name or None/absent -> base
+            iv_specs = req.get("interventions") or []
             try:
-                # ---- phase 1: READING — one prefill pass, lens at each
-                # position of the user's newest message. (use_cache without an
-                # explicit cache object: hybrid-attention models build their own)
-                with torch.no_grad():
-                    out = hf_model(input_ids=input_ids, use_cache=True)
-                cache = out.past_key_values
-                resids = dict(catcher.acts)
-                for pos in range(read_from, input_ids.shape[1]):
-                    tok_text = tokenizer.decode([input_ids[0, pos].item()])
-                    frame = {
-                        "type": "frame", "phase": "reading", "tok": tok_text,
-                        "thoughts": readout(resids, pos),
-                    }
-                    await ws.send_text(json.dumps(frame))
-                    await asyncio.sleep(0)  # yield to the event loop
+                ivs = (interventions.prepare(iv_specs, tokenizer, LENS_VECTORS,
+                                             BAND, lens.source_layers)
+                       if iv_specs else [])
+            except (ValueError, KeyError, RuntimeError) as e:
+                await ws.send_text(json.dumps({"type": "error", "error": str(e)}))
+                continue                                # keep the socket alive
 
-                # ---- phase 2: THINKING/SPEAKING — token-by-token decode with
-                # KV cache; lens on the newest position each step.
-                eos_ids = hf_model.generation_config.eos_token_id
-                eos_ids = set(eos_ids if isinstance(eos_ids, list) else [eos_ids])
-                logits = out.logits[:, -1]
-                reply_ids: list[int] = []
-                for _ in range(max_new):
-                    probs = torch.softmax(logits.float() / temperature, -1)
-                    # top-p 0.95
-                    sp, si = probs.sort(descending=True)
-                    keep = sp.cumsum(-1) - sp < 0.95
-                    sp = sp * keep
-                    nxt = si[0, torch.multinomial(sp[0] / sp.sum(), 1)].item()
-                    if nxt in eos_ids:
-                        break
-                    reply_ids.append(nxt)
-                    with torch.no_grad():
-                        out = hf_model(
-                            input_ids=torch.tensor([[nxt]], device=model.input_device),
-                            past_key_values=cache, use_cache=True,
-                        )
-                    cache = out.past_key_values
-                    logits = out.logits[:, -1]
-                    frame = {
-                        "type": "frame", "phase": "thinking",
-                        "out": tokenizer.decode([nxt]),
-                        "thoughts": readout(catcher.acts, -1),
-                    }
-                    await ws.send_text(json.dumps(frame))
-                    await asyncio.sleep(0)
+            input_ids, read_from = encode_chat(messages)
+            # Order is load-bearing: enter InterventionHooks (write hooks) BEFORE
+            # constructing ResidualCatcher (read hooks), so readouts reflect the
+            # post-intervention stream. The adapter context wraps both forwards.
+            # The lock serializes the whole generation on the shared model.
+            await _gen_lock.acquire()
+            try:
+                with adapters.use(adapter_name):                   # base when falsy
+                    hook_ctx = (interventions.InterventionHooks(model.layers, ivs)
+                                if ivs else contextlib.nullcontext())
+                    with hook_ctx:                                 # BEFORE the catcher
+                        catcher = ResidualCatcher(model.layers, VIZ_LAYERS)
+                        try:
+                            # ---- phase 1: READING — one prefill pass, lens at each
+                            # position of the user's newest message. (use_cache without an
+                            # explicit cache object: hybrid-attention models build their own)
+                            with torch.no_grad():
+                                out = hf_model(input_ids=input_ids, use_cache=True)
+                            cache = out.past_key_values
+                            resids = dict(catcher.acts)
+                            for pos in range(read_from, input_ids.shape[1]):
+                                tok_text = tokenizer.decode([input_ids[0, pos].item()])
+                                frame = {
+                                    "type": "frame", "phase": "reading", "tok": tok_text,
+                                    "thoughts": readout(resids, pos),
+                                }
+                                await ws.send_text(json.dumps(frame))
+                                await asyncio.sleep(0)  # yield to the event loop
 
-                await ws.send_text(json.dumps({
-                    "type": "done",
-                    "text": tokenizer.decode(reply_ids, skip_special_tokens=True),
-                }))
+                            # ---- phase 2: THINKING/SPEAKING — token-by-token decode with
+                            # KV cache; lens on the newest position each step.
+                            eos_ids = hf_model.generation_config.eos_token_id
+                            eos_ids = set(eos_ids if isinstance(eos_ids, list) else [eos_ids])
+                            logits = out.logits[:, -1]
+                            reply_ids: list[int] = []
+                            for _ in range(max_new):
+                                probs = torch.softmax(logits.float() / temperature, -1)
+                                # top-p 0.95
+                                sp, si = probs.sort(descending=True)
+                                keep = sp.cumsum(-1) - sp < 0.95
+                                sp = sp * keep
+                                nxt = si[0, torch.multinomial(sp[0] / sp.sum(), 1)].item()
+                                if nxt in eos_ids:
+                                    break
+                                reply_ids.append(nxt)
+                                with torch.no_grad():
+                                    out = hf_model(
+                                        input_ids=torch.tensor([[nxt]], device=model.input_device),
+                                        past_key_values=cache, use_cache=True,
+                                    )
+                                cache = out.past_key_values
+                                logits = out.logits[:, -1]
+                                frame = {
+                                    "type": "frame", "phase": "thinking",
+                                    "out": tokenizer.decode([nxt]),
+                                    "thoughts": readout(catcher.acts, -1),
+                                }
+                                await ws.send_text(json.dumps(frame))
+                                await asyncio.sleep(0)
+
+                            await ws.send_text(json.dumps({
+                                "type": "done",
+                                "text": tokenizer.decode(reply_ids, skip_special_tokens=True),
+                            }))
+                        finally:
+                            catcher.close()
+            except (ValueError, KeyError, RuntimeError) as e:      # unknown adapter, OOM, etc.
+                await ws.send_text(json.dumps({"type": "error", "error": str(e)}))
+                continue
             finally:
-                catcher.close()
+                _gen_lock.release()
     except WebSocketDisconnect:
         pass
 
 
 if __name__ == "__main__":
-    print(f"[subtext] ready -> http://localhost:{PORT}")
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    print(f"[subtext] ready -> http://{HOST}:{PORT}")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

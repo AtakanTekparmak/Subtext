@@ -161,6 +161,23 @@
           text-overflow: ellipsis; max-width: 100%; }
   .chip:hover { color: var(--ink); border-color: rgba(255,255,255,.22); }
 
+  /* adapter selector (header) — only shown when adapters are configured */
+  #adapter { background: rgba(255,255,255,.06); border: 1px solid var(--hair);
+             color: var(--dim); border-radius: 6px; font: 10px var(--sans);
+             padding: 3px 5px; cursor: pointer; max-width: 130px; }
+  #adapter:hover { color: var(--ink); }
+
+  /* per-word intervention controls (inside the inspector) */
+  #iv-controls { display: flex; gap: 6px; align-items: center; margin-top: 10px; }
+  #iv-alpha { flex: none; width: 60px; accent-color: var(--think); cursor: pointer; }
+  .iv-btn { background: rgba(255,255,255,.06); border: 1px solid var(--hair);
+            color: var(--dim); border-radius: 6px; font: 10px var(--sans);
+            padding: 3px 7px; cursor: pointer; transition: color .15s, border-color .15s; }
+  .iv-btn:hover { color: var(--ink); border-color: rgba(255,255,255,.22); }
+  #iv-chips { display: flex; gap: 6px; padding: 0 18px 12px; flex-wrap: wrap; }
+  #iv-chips:empty { display: none; }
+  #iv-chips .chip:hover { border-color: color-mix(in srgb, var(--think) 55%, var(--hair)); }
+
   /* stats */
   #stats { display: grid; grid-template-columns: repeat(4, 1fr);
            border-bottom: 1px solid var(--hair); }
@@ -227,6 +244,7 @@
   <span class="mark">Subtext</span>
   <span class="sub">the words beneath the words</span>
   <div class="right">
+    <select id="adapter" title="chat against a LoRA adapter" style="display:none"></select>
     <span id="export" style="cursor:pointer" title="download this session as a replay file">⤓ session</span>
     <span id="conn">connecting…</span>
     <div id="phase"><span class="dot"></span><span id="phasetext">idle</span></div>
@@ -248,6 +266,12 @@
       <div class="kv"><span>depth</span><b id="in-depth">—</b></div>
       <div class="kv"><span>frames</span><b id="in-frames">—</b></div>
       <canvas id="in-spark" width="208" height="44"></canvas>
+      <div id="iv-controls">
+        <input id="iv-alpha" type="range" min="0.5" max="8" step="0.5" value="4" title="strength α">
+        <button class="iv-btn" data-k="steer">steer</button>
+        <button class="iv-btn" data-k="ablate">ablate</button>
+        <button class="iv-btn" data-k="swap">swap→</button>
+      </div>
     </div>
     <div id="foot">
       thoughts sink toward speech · <b>size</b> = strength ·
@@ -285,6 +309,7 @@
         <span class="chip">The currency of the country shaped like a boot is…</span>
         <span class="chip">Name an animal that spins webs. One word only.</span>
       </div>
+      <div id="iv-chips"></div>
     </div>
 
     <div id="stats">
@@ -734,6 +759,51 @@ const log = document.getElementById("log"), inp = document.getElementById("inp")
 const words = document.getElementById("words"), wordsCount = document.getElementById("words-count");
 const history = [];
 
+/* ---------------- adapters + interventions (optional) ----------------
+   Both features are opt-in and back-compatible: with no adapters configured
+   the selector stays hidden, and with no interventions queued the chat request
+   adds only inert `adapter:null, interventions:[]` keys that the server treats
+   as base (old servers ignore them). `BAND` is the server's default layer band. */
+let BAND = null;
+const adapterSel = document.getElementById("adapter");
+function buildAdapterUI(list) {
+  if (!list.length) { adapterSel.style.display = "none"; return; }  // hidden => upstream UI
+  adapterSel.innerHTML = '<option value="">base</option>'
+    + list.map(n => `<option value="${n}">${n}</option>`).join("");
+  adapterSel.style.display = "";
+}
+
+/* active write-side edits, sent with each chat and re-applied to every reply */
+const interventions = [];
+let pendingSwap = null;
+const ivChipsEl = document.getElementById("iv-chips");
+function renderIvChips() {
+  ivChipsEl.innerHTML = "";
+  interventions.forEach((iv, i) => {
+    const c = document.createElement("span"); c.className = "chip";
+    c.textContent = iv.kind === "swap"
+      ? `swap ${iv.source}⇄${iv.target} ×`
+      : `${iv.kind} ${iv.source} α${iv.alpha} ×`;
+    c.title = "click to remove";
+    c.onclick = () => { interventions.splice(i, 1); renderIvChips(); };
+    ivChipsEl.appendChild(c);
+  });
+}
+document.querySelectorAll("#iv-controls .iv-btn").forEach(b => b.onclick = () => {
+  const w = field.selected && field.selected.word; if (!w) return;
+  const alpha = +document.getElementById("iv-alpha").value;
+  const k = b.dataset.k;
+  if (k === "swap") {
+    if (!pendingSwap) { pendingSwap = w; b.textContent = "pick target…"; return; }
+    interventions.push({ kind: "swap", source: pendingSwap, target: w, alpha });
+    pendingSwap = null; b.textContent = "swap→";
+  } else {
+    // steer α ~ J-lens units (norm-scaled add); ablate removes the projection (α≈1)
+    interventions.push({ kind: k, source: w, alpha: k === "ablate" ? 1 : alpha });
+  }
+  renderIvChips();
+});
+
 /* ---------------- cumulative word statistics (panel A) ---------------- */
 let panelMode = "ledger";
 function setPanel(mode) {
@@ -1031,10 +1101,16 @@ function connect() {
     if (m.type === "hello") {
       layoutRails(m.layers, m.n_layers);
       conn.textContent = `${m.model} · ${m.layers.length} lens layers`;
+      BAND = m.band || null;
+      buildAdapterUI(m.adapters || []);
       return;
     }
     if (m.type === "frame") ingestFrame(m);
     else if (m.type === "done") ingestDone(m);
+    else if (m.type === "error") {
+      conn.textContent = "⚠ " + m.error;
+      busy = false; if (!REPLAY) { send.disabled = false; inp.focus(); }
+    }
   };
 }
 function submit(text) {
@@ -1044,7 +1120,11 @@ function submit(text) {
   addMsg("user", text);
   history.push({ role: "user", content: text });
   recorded.push({ type: "user", text });
-  ws.send(JSON.stringify({ type: "chat", messages: history }));
+  ws.send(JSON.stringify({
+    type: "chat", messages: history,
+    adapter: adapterSel.value || null,   // null => base model
+    interventions,                        // [] => base reply (back-compatible)
+  }));
   inp.value = "";
 }
 send.onclick = () => submit(inp.value);

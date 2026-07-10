@@ -1,0 +1,16 @@
+Subtext
+Copyright 2026 the Subtext contributors
+
+This product includes software developed as part of:
+
+- jacobian-lens (Anthropic), Apache-2.0
+  https://github.com/anthropics/jacobian-lens
+  The Jacobian-lens method and reference implementation.
+
+- jspace-scope (MRIIOT), Apache-2.0
+  https://github.com/MRIIOT/jspace-scope
+  interventions.py is a port (with adaptation) of the write-side
+  steer/swap/ablate operations from jspace-scope.
+
+Pre-fitted lens weights: Neuronpedia (neuronpedia/jacobian-lens).
+Model: Qwen/Qwen3.5-4B.
