@@ -118,7 +118,11 @@ def prepare(interventions: list[dict], tok, vectors: LensVectors,
             entry = {"v_s": v_s / v_s.norm().clamp_min(1e-6)}
             if iv.kind == "swap":
                 v_t = vectors.vector(tgt_id, l)
-                V = torch.stack([v_s, v_t])                    # [2, d]
+                # Normalise both directions to unit length before stacking so the
+                # swap strength is symmetric and consistent with steer/ablate.
+                vs_n = v_s / v_s.norm().clamp_min(1e-6)
+                vt_n = v_t / v_t.norm().clamp_min(1e-6)
+                V = torch.stack([vs_n, vt_n])                  # [2, d]
                 entry["V"] = V
                 # SVD-backed pinv is unreliable on the MPS backend; compute the
                 # tiny [2,d] pseudo-inverse on CPU and move back (device-safe on
@@ -148,7 +152,11 @@ def apply_to_hidden(h: torch.Tensor, iv: Intervention, layer: int) -> torch.Tens
         x = x - iv.alpha * (x @ v).unsqueeze(-1) * v
     elif iv.kind == "steer":
         v = entry["v_s"]
-        x = x + iv.alpha * x.norm(dim=-1, keepdim=True) * v
+        # Clamp the per-position scaling norm to the median over positions so the
+        # huge-norm attention-sink (BOS) token cannot dominate the steer.
+        n = x.norm(dim=-1, keepdim=True)
+        n = n.clamp_max(n.median(dim=-2, keepdim=True).values)
+        x = x + iv.alpha * n * v
     return x.to(orig_dtype)
 
 
@@ -169,6 +177,8 @@ class InterventionHooks:
             for l in iv.vectors:
                 touched.setdefault(l, []).append(iv)
         for l, ivs in touched.items():
+            # Invariant: register with prepend=False so the read hook
+            # (ResidualCatcher) runs after this and sees the post-edit residual.
             self.handles.append(
                 self.layers[l].register_forward_hook(self._make_hook(l, ivs)))
         return self

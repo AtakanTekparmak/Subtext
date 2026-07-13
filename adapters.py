@@ -8,7 +8,10 @@
 # the block modules (which model.layers exposes and the lens/intervention hooks
 # read) nor wrap hf_model, so hf_model(...) and all forward hooks are unchanged.
 
+import os
 from contextlib import contextmanager
+
+from huggingface_hub import snapshot_download
 
 
 class AdapterManager:
@@ -25,17 +28,32 @@ class AdapterManager:
     def _ensure(self, name: str):
         if name in self._loaded:
             return
+        # Reconcile after a partial prior load: if peft already knows this
+        # adapter, just mark it loaded (avoids peft's "adapter already exists").
+        if name in getattr(self._model, "peft_config", {}):
+            self._loaded.add(name)
+            return
         s = self._specs[name]
         if isinstance(s, str):
             s = {"repo": s}
-        kw = {"adapter_name": name}
-        if s.get("subfolder"):
-            kw["subfolder"] = s["subfolder"]
-        if s.get("revision"):
-            kw["revision"] = s["revision"]
+        repo = s["repo"]
+        sub = s.get("subfolder")
+        rev = s.get("revision")
+        # Resolve the source to a local directory first, then hand load_adapter a
+        # plain path with NO subfolder/revision kwargs — those signatures differ
+        # across transformers versions, but a local path behaves identically.
+        if os.path.isdir(repo):
+            local = os.path.join(repo, sub) if sub else repo
+        else:
+            local = snapshot_download(
+                repo, revision=rev,
+                allow_patterns=[sub + "/*"] if sub else None,
+            )
+            if sub:
+                local = os.path.join(local, sub)
         # load_adapter imports peft internally; raises a clear error if peft
         # is missing or the source is invalid.
-        self._model.load_adapter(s["repo"], **kw)
+        self._model.load_adapter(local, adapter_name=name)
         self._loaded.add(name)
 
     @contextmanager
@@ -51,9 +69,9 @@ class AdapterManager:
         if name not in self._specs:
             raise KeyError(f"unknown adapter {name!r}")
         self._ensure(name)
-        self._model.set_adapter(name)
-        self._model.enable_adapters()
         try:
+            self._model.set_adapter(name)
+            self._model.enable_adapters()
             yield
         finally:
             self._model.disable_adapters()       # base is the resting state

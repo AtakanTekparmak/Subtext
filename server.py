@@ -264,20 +264,24 @@ async def ws_chat(ws: WebSocket):
     }))
     try:
         while True:
-            req = json.loads(await ws.receive_text())
-            if req.get("type") != "chat":
-                continue
-            messages = req["messages"]
-            max_new = min(int(req.get("max_tokens", 220)), 512)
-            temperature = float(req.get("temperature", 0.8))
-
-            adapter_name = req.get("adapter")           # name or None/absent -> base
-            iv_specs = req.get("interventions") or []
+            raw = await ws.receive_text()
+            try:
+                req = json.loads(raw)
+                if req.get("type") != "chat":
+                    continue
+                messages = req["messages"]
+                max_new = min(int(req.get("max_tokens", 220)), 512)
+                temperature = max(1e-5, float(req.get("temperature", 0.8)))  # avoid inf/NaN softmax
+                adapter_name = req.get("adapter")       # name or None/absent -> base
+                iv_specs = req.get("interventions") or []
+            except Exception as e:                      # bad json / missing field / bad cast
+                await ws.send_text(json.dumps({"type": "error", "error": str(e)}))
+                continue                                # keep the socket alive, before the lock
             try:
                 ivs = (interventions.prepare(iv_specs, tokenizer, LENS_VECTORS,
                                              BAND, lens.source_layers)
                        if iv_specs else [])
-            except (ValueError, KeyError, RuntimeError) as e:
+            except Exception as e:
                 await ws.send_text(json.dumps({"type": "error", "error": str(e)}))
                 continue                                # keep the socket alive
 
@@ -314,6 +318,9 @@ async def ws_chat(ws: WebSocket):
                             # KV cache; lens on the newest position each step.
                             eos_ids = hf_model.generation_config.eos_token_id
                             eos_ids = set(eos_ids if isinstance(eos_ids, list) else [eos_ids])
+                            eos_ids.discard(None)       # unset ids can't stop generation
+                            if not eos_ids and tokenizer.eos_token_id is not None:
+                                eos_ids = {tokenizer.eos_token_id}
                             logits = out.logits[:, -1]
                             reply_ids: list[int] = []
                             for _ in range(max_new):
@@ -347,7 +354,7 @@ async def ws_chat(ws: WebSocket):
                             }))
                         finally:
                             catcher.close()
-            except (ValueError, KeyError, RuntimeError) as e:      # unknown adapter, OOM, etc.
+            except Exception as e:                                 # unknown adapter, OOM, load_adapter TypeError, etc.
                 await ws.send_text(json.dumps({"type": "error", "error": str(e)}))
                 continue
             finally:
@@ -358,4 +365,7 @@ async def ws_chat(ws: WebSocket):
 
 if __name__ == "__main__":
     print(f"[subtext] ready -> http://{HOST}:{PORT}")
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+    # ws_ping_*=None: a long synchronous generation must not be torn down by
+    # keepalive; the per-token frames already keep the socket busy.
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning",
+                ws_ping_interval=None, ws_ping_timeout=None)
